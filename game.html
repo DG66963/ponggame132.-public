@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Ping Pong — 2 Spieler</title>
+<style>
+  :root{--bg:#0b1220;--panel:#0f1724;--accent:#10b981;--accent2:#60a5fa;--text:#e6eef8}
+  html,body{height:100%;margin:0;font-family:Inter, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial}
+  body{display:flex;align-items:center;justify-content:center;background:linear-gradient(180deg,#071029,#07121a);color:var(--text)}
+  .wrap{width:960px;max-width:96vw;background:linear-gradient(180deg,rgba(255,255,255,0.02),rgba(255,255,255,0.01));padding:14px;border-radius:12px;box-shadow:0 10px 40px rgba(2,6,23,0.7)}
+  header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}
+  h1{font-size:18px;margin:0}
+  #gameCanvas{display:block;width:100%;height:520px;border-radius:8px;background:linear-gradient(180deg,#041627,#02101a)}
+  .controls{display:flex;gap:8px;align-items:center}
+  button{background:var(--panel);border:1px solid rgba(255,255,255,0.03);color:var(--text);padding:8px 10px;border-radius:8px;cursor:pointer}
+  .info{font-size:14px;opacity:0.9}
+  .kbd{font-weight:700;color:var(--accent2)}
+  .footer{margin-top:8px;font-size:13px;color:rgba(230,238,248,0.85)}
+  @media (max-width:600px){#gameCanvas{height:66vw}}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Ping Pong — 2 Spieler</h1>
+      <div class="controls">
+        <div class="info">Links: <span class="kbd">W / S</span> · Rechts: <span class="kbd">↑ / ↓</span></div>
+        <button id="restartBtn">Neustarten</button>
+        <button id="swapBtn">Seiten tauschen</button>
+      </div>
+    </header>
+
+    <canvas id="gameCanvas" width="960" height="520"></canvas>
+
+    <div class="footer">Punkte bis Sieg: <span id="target">7</span> · Taste <span class="kbd">P</span> pausiert. Tippe auf das Spielfeld für Touch-Steuerung (je Seite halten).</div>
+  </div>
+
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+const restartBtn = document.getElementById('restartBtn');
+const swapBtn = document.getElementById('swapBtn');
+const targetEl = document.getElementById('target');
+
+let DPR = window.devicePixelRatio || 1;
+function resize(){
+  DPR = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  canvas.width = Math.floor(w * DPR);
+  canvas.height = Math.floor(h * DPR);
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// Audio helper (WebAudio)
+const AudioCtx = window.AudioContext || window.webkitAudioContext;
+const audioCtx = AudioCtx ? new AudioCtx() : null;
+function beep(freq=440, time=0.06, type='sine', gain=0.12){
+  if(!audioCtx) return; const o = audioCtx.createOscillator(); const g = audioCtx.createGain();
+  o.type = type; o.frequency.value = freq; g.gain.value = gain;
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start(); o.stop(audioCtx.currentTime + time);
+}
+
+// Game state
+const state = {
+  running:true,
+  paused:false,
+  targetScore:7,
+  leftScore:0,
+  rightScore:0,
+  lastTime:performance.now(),
+  swapped:false
+};
+
+audioAllowed=false;
+canvas.addEventListener('click', ()=>{ if(audioCtx && audioCtx.state==='suspended'){ audioCtx.resume(); } audioAllowed=true; });
+
+// Objects
+const paddle = (x)=>({x, y:0, w:12, h:110, speed:1600, vy:0});
+let left = paddle(30);
+let right = paddle(0); // x set on reset
+const ball = {x:0,y:0,r:9,vx:0,vy:0,speed:480,spin:0};
+
+function resetObjects(){
+  const cw = canvas.clientWidth; const ch = canvas.clientHeight;
+  left = paddle(30);
+  left.y = ch/2 - left.h/2;
+  right = paddle(cw - 30 - 12);
+  right.y = ch/2 - right.h/2;
+  ball.x = cw/2; ball.y = ch/2; ball.r = 9;
+  // random start direction
+  const angle = (Math.random()*Math.PI/4) - Math.PI/8; // -22.5..22.5°
+  const dir = Math.random() < 0.5 ? -1 : 1;
+  ball.vx = dir * ball.speed * Math.cos(angle);
+  ball.vy = ball.speed * Math.sin(angle);
+}
+
+resetObjects();
+
+// Input
+const keys = {w:false,s:false,up:false,down:false};
+window.addEventListener('keydown', e=>{
+  if(e.key.toLowerCase()==='w') keys.w=true;
+  if(e.key.toLowerCase()==='s') keys.s=true;
+  if(e.key==='ArrowUp') keys.up=true;
+  if(e.key==='ArrowDown') keys.down=true;
+  if(e.key.toLowerCase()==='p'){ state.paused = !state.paused; }
+});
+window.addEventListener('keyup', e=>{
+  if(e.key.toLowerCase()==='w') keys.w=false;
+  if(e.key.toLowerCase()==='s') keys.s=false;
+  if(e.key==='ArrowUp') keys.up=false;
+  if(e.key==='ArrowDown') keys.down=false;
+});
+
+// Touch: hold left or right half to move paddles automatically to touch Y
+let touchState = {left:false,right:false,ly:0,ry:0};
+canvas.addEventListener('touchstart', e=>{ e.preventDefault(); for(let t of e.touches){ handleTouch(t.clientX, t.clientY, true); } });
+canvas.addEventListener('touchmove', e=>{ e.preventDefault(); for(let t of e.touches){ handleTouch(t.clientX, t.clientY, true); } });
+canvas.addEventListener('touchend', e=>{ e.preventDefault(); if(e.touches.length===0){ touchState.left=false; touchState.right=false; } });
+function handleTouch(px, py, down){
+  const rect = canvas.getBoundingClientRect();
+  const x = px - rect.left; const y = py - rect.top;
+  if(x < rect.width/2){ touchState.left = down; touchState.ly = y; }
+  else { touchState.right = down; touchState.ry = y; }
+}
+
+// Game logic
+function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
+
+function update(dt){
+  if(state.paused) return;
+  const ch = canvas.clientHeight;
+  // Left paddle input
+  let targetY = null;
+  if(keys.w) left.vy = -left.speed; else if(keys.s) left.vy = left.speed; else left.vy = 0;
+  if(touchState.left){ // follow touch
+    targetY = touchState.ly - left.h/2; const dy = targetY - left.y; left.vy = clamp(dy*8, -left.speed, left.speed);
+  }
+  left.y += left.vy * dt; left.y = clamp(left.y, 0, ch - left.h);
+
+  // Right paddle input
+  if(keys.up) right.vy = -right.speed; else if(keys.down) right.vy = right.speed; else right.vy = 0;
+  if(touchState.right){ targetY = touchState.ry - right.h/2; const dy = targetY - right.y; right.vy = clamp(dy*8, -right.speed, right.speed); }
+  right.y += right.vy * dt; right.y = clamp(right.y, 0, ch - right.h);
+
+  // Ball movement
+  ball.x += ball.vx * dt; ball.y += ball.vy * dt;
+
+  // Top/bottom collision
+  if(ball.y - ball.r <= 0){ ball.y = ball.r; ball.vy *= -1; beep(880,0.03); }
+  if(ball.y + ball.r >= ch){ ball.y = ch - ball.r; ball.vy *= -1; beep(880,0.03); }
+
+  // Paddle collisions (AABB-ish)
+  // Left
+  if(ball.vx < 0 && ball.x - ball.r <= left.x + left.w && ball.x - ball.r > left.x){
+    if(ball.y > left.y && ball.y < left.y + left.h){ // hit
+      // reflect with angle depending on hit position
+      const rel = (ball.y - (left.y + left.h/2)) / (left.h/2); // -1..1
+      const ang = rel * Math.PI/3; // -60..60 deg
+      const speed = Math.hypot(ball.vx, ball.vy) * 1.03; // slight accel
+      ball.vx = Math.abs(speed * Math.cos(ang));
+      ball.vy = speed * Math.sin(ang);
+      // add spin from paddle movement
+      ball.vy += left.vy * 0.08;
+      beep(600,0.04);
+    }
+  }
+  // Right
+  if(ball.vx > 0 && ball.x + ball.r >= right.x && ball.x + ball.r < right.x + right.w){
+    if(ball.y > right.y && ball.y < right.y + right.h){
+      const rel = (ball.y - (right.y + right.h/2)) / (right.h/2);
+      const ang = rel * Math.PI/3;
+      const speed = Math.hypot(ball.vx, ball.vy) * 1.03;
+      ball.vx = -Math.abs(speed * Math.cos(ang));
+      ball.vy = speed * Math.sin(ang);
+      ball.vy += right.vy * 0.08;
+      beep(600,0.04);
+    }
+  }
+
+  // Score (ball passed left or right)
+  const cw = canvas.clientWidth;
+  if(ball.x + ball.r < 0){ // right scores
+    state.rightScore += 1; checkPoint(); resetRound(1);
+  }
+  if(ball.x - ball.r > cw){ // left scores
+    state.leftScore += 1; checkPoint(); resetRound(-1);
+  }
+}
+
+function checkPoint(){
+  beep(1000,0.08);
+  if(state.leftScore >= state.targetScore || state.rightScore >= state.targetScore){
+    state.running=false; state.paused=true;
+    // announce winner (draw overlay in render)
+  }
+}
+
+function resetRound(servingDir){
+  // small pause then reset ball center
+  resetObjects();
+  // serve towards the player who conceded (servingDir: -1 left served, 1 right served) - flip to give to scorer
+  const dir = servingDir; // we keep random initial direction
+}
+
+// Draw
+function draw(){
+  const w = canvas.clientWidth; const h = canvas.clientHeight;
+  // background
+  ctx.clearRect(0,0,w,h);
+  // court middle line
+  ctx.save(); ctx.globalAlpha = 0.12; ctx.fillStyle = '#fff';
+  const dashH = 20; const gap = 14; let y=0; while(y<h){ ctx.fillRect(w/2 - 2, y, 4, dashH); y += dashH + gap; }
+  ctx.restore();
+
+  // paddles
+  roundRect(ctx, left.x, left.y, left.w, left.h, 6, true, false, '#10b981');
+  roundRect(ctx, right.x, right.y, right.w, right.h, 6, true, false, '#60a5fa');
+
+  // ball
+  ctx.beginPath(); ctx.fillStyle = '#f8fafc'; ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI*2); ctx.fill();
+
+  // scores
+  ctx.fillStyle = '#dbeafe'; ctx.font = 'bold 38px system-ui'; ctx.textAlign = 'center'; ctx.fillText(state.leftScore, w*0.25, 60); ctx.fillText(state.rightScore, w*0.75, 60);
+
+  // target
+  ctx.fillStyle = 'rgba(219,234,254,0.7)'; ctx.font='14px system-ui'; ctx.textAlign='center'; ctx.fillText('Bis ' + state.targetScore + ' Punkte', w/2, 36);
+
+  // paused overlay
+  if(state.paused){
+    ctx.fillStyle = 'rgba(2,6,23,0.6)'; ctx.fillRect(0, h/2 - 60, w, 120);
+    ctx.fillStyle = '#fff'; ctx.font='bold 28px system-ui'; ctx.textAlign='center';
+    if(!state.running){
+      const winner = state.leftScore > state.rightScore ? 'Links gewinnt!' : 'Rechts gewinnt!';
+      ctx.fillText(winner, w/2, h/2 - 2);
+      ctx.font='16px system-ui'; ctx.fillText('Drücke „Neustarten“, um erneut zu spielen', w/2, h/2 + 28);
+    } else {
+      ctx.fillText('Pause', w/2, h/2 - 2);
+      ctx.font='16px system-ui'; ctx.fillText('Drücke P zum Fortsetzen', w/2, h/2 + 28);
+    }
+    ctx.textAlign='start';
+  }
+}
+
+function roundRect(ctx,x,y,w,h,r,fill,stroke,color){ if(color) ctx.fillStyle = color; ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); if(fill) ctx.fill(); if(stroke) ctx.stroke(); }
+
+// Main loop
+function loop(now){
+  resize();
+  const dt = Math.min(0.05, (now - state.lastTime)/1000);
+  state.lastTime = now;
+  if(state.running && !state.paused){ update(dt); }
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// Controls
+restartBtn.addEventListener('click', ()=>{ state.leftScore=0; state.rightScore=0; state.running=true; state.paused=false; resetObjects(); });
+swapBtn.addEventListener('click', ()=>{ state.swapped = !state.swapped; // swap paddle X coordinates and controls visually
+  const cw = canvas.clientWidth; left.x = state.swapped ? cw - 30 - left.w : 30; right.x = state.swapped ? 30 : cw - 30 - right.w; });
+
+// initialize positions on load/resize
+window.addEventListener('load', ()=>{ resetObjects(); });
+window.addEventListener('orientationchange', ()=>{ resetObjects(); });
+
+// Mouse for quick touch-like control: click and hold left/right half to move paddle to mouse y
+let mouseDown = false; canvas.addEventListener('mousedown', (e)=>{ mouseDown=true; handleMouse(e); });
+canvas.addEventListener('mousemove', (e)=>{ if(mouseDown) handleMouse(e); });
+canvas.addEventListener('mouseup', ()=>{ mouseDown=false; touchState.left=false; touchState.right=false; });
+function handleMouse(e){ const rect = canvas.getBoundingClientRect(); const x = e.clientX - rect.left; const y = e.clientY - rect.top; if(x < rect.width/2){ touchState.left = true; touchState.ly = y; } else { touchState.right = true; touchState.ry = y; } }
+
+// expose setting target score via prompt when clicking target text
+document.getElementById('target').addEventListener('click', ()=>{
+  const v = parseInt(prompt('Bis wie viele Punkte soll gespielt werden?', state.targetScore));
+  if(Number.isFinite(v) && v>0){ state.targetScore = v; document.getElementById('target').textContent = v; }
+});
+
+</script>
+</body>
+</html>
